@@ -14,60 +14,35 @@
 
 #include <Codec.h>
 
-AM_API_PRIVATE std::shared_ptr<VorbisCodec> s_vorbisCodec = nullptr;
-AM_API_PRIVATE Engine* s_engine = nullptr;
-AM_API_PRIVATE MemoryManager* s_memoryManager = nullptr;
-
-extern "C" {
-
-AM_API_PLUGIN const char* PluginName()
+namespace
 {
-    return "Vorbis Codec";
-}
+    std::shared_ptr<VorbisCodec> s_codec = nullptr;
 
-AM_API_PLUGIN const char* PluginVersion()
-{
-    return "0.5.0";
-}
+    bool Register([[maybe_unused]] const PluginHost* host)
+    {
+        s_codec = Engine::RegisterExtension<VorbisCodec>();
+        return true;
+    }
 
-AM_API_PLUGIN const char* PluginDescription()
-{
-    return "The official Amplitude plugin to encode and decode OGG/Vorbis audio files.";
-}
+    bool Unregister([[maybe_unused]] const PluginHost* host)
+    {
+        Engine::UnregisterExtension(s_codec);
+        return true;
+    }
 
-AM_API_PLUGIN const char* PluginAuthor()
-{
-    return "Sparky Studios";
-}
+    constexpr PluginDescriptor kDescriptor = {
+        .abiVersion = AM_PLUGIN_ABI_VERSION,
+        .structSize = sizeof(PluginDescriptor),
+        .name = "Vorbis Codec",
+        .version = "0.5.0",
+        .description = "The official Amplitude plugin to encode and decode OGG/Vorbis audio files.",
+        .author = "Sparky Studios",
+        .copyright = "Copyright (c) 2021-present Sparky Studios. All rights Reserved.",
+        .license = "Apache License, Version 2.0",
+        .Register = Register,
+        .Unregister = Unregister,
+        .GetInterface = nullptr,
+    };
+} // namespace
 
-AM_API_PLUGIN const char* PluginCopyright()
-{
-    return "Copyright (c) 2021-present Sparky Studios. All rights Reserved.";
-}
-
-AM_API_PLUGIN const char* PluginLicense()
-{
-    return "Apache License, Version 2.0";
-}
-
-AM_API_PLUGIN bool RegisterPlugin(Engine* engine, MemoryManager* memoryManager)
-{
-    s_engine = engine;
-    s_memoryManager = memoryManager;
-
-    s_vorbisCodec = Engine::RegisterExtension<VorbisCodec>();
-
-    return true;
-}
-
-AM_API_PLUGIN bool UnregisterPlugin()
-{
-    Engine::UnregisterExtension(s_vorbisCodec);
-
-    s_engine = nullptr;
-    s_memoryManager = nullptr;
-
-    return true;
-}
-
-} // extern "C"
+AM_DEFINE_PLUGIN(VorbisCodec, kDescriptor)

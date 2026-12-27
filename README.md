@@ -2,41 +2,62 @@
 
 The official Amplitude Audio plugin that adds encoding/decoding of OGG/Vorbis files to your project.
 
-## How to build
+Requires the [Amplitude Audio SDK](https://github.com/AmplitudeAudio/sdk) 1.0.0 or later.
 
-This plugin used [CMake](https://cmake.org) and [vcpkg](https://vcpkg.io). You may need to install them first before to build.
+## Install
 
-Configure the CMake project by giving the path to your Amplitude Audio SDK installation:
+Projects built with [xmake](https://xmake.io) can add the plugin as a package:
 
-```bash
-$ cmake -DCMAKE_TOOLCHAIN_FILE:STRING=/path/to/vcpkg/scripts/buildsystems/vcpkg.cmake -DAM_SDK_PATH:STRING=/path/to/sdk --no-warn-unused-cli -S/path/to/plugin-vorbis -B/path/to/plugin-vorbis/build -G Ninja
+```lua
+add_repositories("amplitude-audio https://github.com/AmplitudeAudio/repo-xmake.git")
+add_requires("amplitudeaudiosdk", "amplitude-plugin-vorbis", { configs = { shared = true } })
+
+target("game")
+  add_packages("amplitudeaudiosdk", "amplitude-plugin-vorbis")
 ```
 
-> Note: We recommend to use Ninja as the generator, but you can use the one you wish.
+Remove `shared = true` to link the SDK and the plugin statically.
 
-Once configured, you can build the project using:
+For other projects, build the plugin as shown below, or download it from the [releases](https://github.com/AmplitudeAudio/plugin-vorbis/releases).
 
-```bash
-$ cmake --build /path/to/plugin-vorbis/build --target all
-```
+## Build
 
-Then, you can install the plugin in the SDK folder with:
+You need xmake 3.0.4 or later and a C++20 compiler. The SDK and the other dependencies are downloaded and built by xmake.
 
 ```bash
-$ cmake --build /path/to/plugin-vorbis/build --target install
+xmake f -m release        # or: -m debug
+xmake build
+xmake test
+xmake install -o /path/to/sdk
 ```
 
-## How to use
+The last command installs the library in `lib/<arch>-<platform>/shared`, the same folder as the libraries of the SDK. Add `--static_plugin=y` to the first command to build a static library instead, installed in `lib/<arch>-<platform>/static`. Plugins are always static on iOS and Android.
 
-The plugin identifier is `AmplitudeVorbisCodecPlugin`, you will just have to use that name when loading the plugin through the engine:
+## Use
+
+Load the plugin after the memory manager is initialized, and before the engine is:
 
 ```cpp
 // Release builds
-Engine::LoadPlugin(AM_OS_STRING("AmplitudeVorbisCodecPlugin"));
+Engine::LoadPlugin(AM_OS_STRING("AmplitudeCodecVorbis"));
 
 // Debug builds
-Engine::LoadPlugin(AM_OS_STRING("AmplitudeVorbisCodecPlugin_d"));
+Engine::LoadPlugin(AM_OS_STRING("AmplitudeCodecVorbis_d"));
 ```
+
+If the library is not next to your game, call `Engine::AddPluginSearchPath()` first.
+
+When the plugin is linked statically, reference it once in a source file of your game, then register it:
+
+```cpp
+// At global scope
+AM_STATIC_LINK_PLUGIN(VorbisCodec)
+
+// Before the initialization of the engine
+Engine::RegisterStaticPlugins();
+```
+
+The engine then plays the `.ogg` files of your project like any other sound. The channels of 5.1 and 7.1 files are put in the order of the engine.
 
 ## License
 

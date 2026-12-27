@@ -8,56 +8,15 @@ on:
       - created
 
 concurrency:
-  group: "build"
+  group: build-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  cleanup:
-    name: Cleanup
-    runs-on: ubuntu-latest
-    permissions:
-      actions: write
-      contents: read
-    steps:
-      - name: Check out code
-        uses: actions/checkout@v4
-
-      - name: Cleanup
-        run: |
-          gh extension install actions/gh-actions-cache
-
-          REPO=${{ github.repository }}
-          BRANCH=${{ github.ref }}
-
-          echo "Fetching list of cache key"
-          cacheKeysForPR=$(gh actions-cache list -R $REPO -B $BRANCH | cut -f 1 )
-
-          ## Setting this to not fail the workflow while deleting cache keys. 
-          set +e
-          echo "Deleting caches..."
-          for cacheKey in $cacheKeysForPR
-          do
-              gh actions-cache delete $cacheKey -R $REPO -B $BRANCH --confirm
-          done
-          echo "Done"
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
   build:
-    needs: [cleanup]
-    uses: AmplitudeAudio/sdk/.github/workflows/cmake.yml@develop
-    with:
-      project-path: .
-      project-slug: plugin_vorbis
-      pull-sdk: true
-      sdk-version: nightly
-      need-flatc: false
-    name: Vorbis Codec
-
-  release:
-    needs: [build]
-    runs-on: ${{ matrix.config.os }}
     name: "[${{ matrix.build_type }}] ${{ matrix.config.name }}"
+    runs-on: ${{ matrix.config.os }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -65,57 +24,75 @@ jobs:
         config:
           - name: "Windows Latest MSVC"
             os: windows-latest
-            archiver: "7z a"
-            target_triplet: x64-windows
+            arch: x64
+            plat: windows
 
           - name: "Ubuntu Latest GCC"
-            os: ubuntu-latest
-            archiver: "7z a"
-            target_triplet: x64-linux
+            os: ubuntu-24.04
+            arch: x86_64
+            plat: linux
 
           - name: "macOS x64 Latest Clang"
-            os: macos-13
-            archiver: "7za a"
-            target_triplet: x64-osx
+            os: macos-15-intel
+            arch: x86_64
+            plat: macosx
+            minver: "12.0"
 
           - name: "macOS arm64 Latest Clang"
-            os: macos-14
-            archiver: "7za a"
-            target_triplet: arm64-osx
+            os: macos-15
+            arch: arm64
+            plat: macosx
+            minver: "12.0"
 
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
-      - name: Restore SDK Cache
-        uses: actions/cache/restore@v4
+      # The packages, the SDK included, are built from sources once then restored from the cache.
+      - name: Setup xmake
+        uses: xmake-io/github-action-setup-xmake@v1
         with:
-          enableCrossOsArchive: true
-          path: sdk
-          key: ${{ matrix.build_type }}-plugin_vorbis-${{ matrix.config.target_triplet }}-${{ hashFiles('**/sdk') }}
-          restore-keys: |
-            ${{ matrix.build_type }}-plugin_vorbis-${{ matrix.config.target_triplet }}-
+          xmake-version: latest
+          actions-cache-folder: ".xmake-cache"
+          actions-cache-key: ${{ matrix.build_type }}-${{ matrix.config.arch }}-${{ matrix.config.plat }}
+          package-cache: true
+          package-cache-key: ${{ matrix.build_type }}-${{ matrix.config.arch }}-${{ matrix.config.plat }}
 
-      - name: Pack
-        shell: bash
-        run: ${{ matrix.config.archiver }} ./${{ matrix.build_type }}_plugin_vorbis_${{ matrix.config.target_triplet }}.7z LICENSE README.md sdk
+      - name: Setup Latest Xcode version
+        if: startsWith(matrix.config.os, 'macos')
+        uses: maxim-lobanov/setup-xcode@v1.6.0
+        with:
+          xcode-version: latest
+
+      - name: Configure
+        run: xmake f -y -a ${{ matrix.config.arch }} -p ${{ matrix.config.plat }} -m ${{ matrix.build_type }} ${{ matrix.config.minver && format('--target_minver={0}', matrix.config.minver) || '' }}
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.config.minver }}
+
+      - name: Build
+        run: xmake b -y
+
+      - name: Test
+        run: xmake test -v
+
+      - name: Install
+        run: xmake i -o sdk
 
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
+          name: ${{ matrix.build_type }}_plugin_vorbis_${{ matrix.config.arch }}-${{ matrix.config.plat }}
           path: |
             LICENSE
             README.md
             sdk/
-          name: ${{ matrix.build_type }}_plugin_vorbis_${{ matrix.config.target_triplet }}
 
       - name: Upload release asset
-        if: github.event_name == 'release' && (github.event.action == 'published' || github.event.action == 'created')
-        uses: actions/upload-release-asset@v1
+        if: github.event_name == 'release'
+        shell: bash
+        run: |
+          archive="${{ matrix.build_type }}_plugin_vorbis_${{ matrix.config.arch }}-${{ matrix.config.plat }}.zip"
+          python3 -m zipfile -c "$archive" LICENSE README.md sdk || python -m zipfile -c "$archive" LICENSE README.md sdk
+          gh release upload "${{ github.event.release.tag_name }}" "$archive" --clobber
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          upload_url: ${{ github.event.release.upload_url }}
-          asset_path: ./${{ matrix.build_type }}_plugin_vorbis_${{ matrix.config.target_triplet }}.7z
-          asset_name: ${{ matrix.build_type }}_plugin_vorbis_${{ matrix.config.target_triplet }}.7z
-          asset_content_type: application/x-7z-compressed
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
