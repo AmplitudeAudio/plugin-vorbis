@@ -12,28 +12,55 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <climits>
+#include <random>
+
 #include <Codec.h>
 
-AM_API_PRIVATE size_t read_callback(void* ptr, size_t size, size_t nmemb, void* userdata)
+namespace
 {
-    auto* file = static_cast<File*>(userdata);
-    return file->Read(static_cast<AmUInt8Buffer>(ptr), nmemb);
-}
+    // Vorbis orders the channels in its own way. Gives where each Vorbis channel goes in the layouts of the engine, or nullptr when
+    // both orders are the same. See https://xiph.org/vorbis/doc/Vorbis_I_spec.html#x1-810004.3.9
+    const AmUInt8* GetChannelOrder(AmUInt32 channelCount)
+    {
+        // Front left, center, front right, rear left, rear right, LFE.
+        static constexpr AmUInt8 k51[] = { 0, 2, 1, 4, 5, 3 };
 
-AM_API_PRIVATE int seek_callback(void* userdata, ogg_int64_t offset, int whence)
-{
-    auto* file = static_cast<File*>(userdata);
-    file->Seek(offset, static_cast<eFileSeekOrigin>(whence));
-    return 0;
-}
+        // Front left, center, front right, side left, side right, rear left, rear right, LFE.
+        static constexpr AmUInt8 k71[] = { 0, 2, 1, 6, 7, 4, 5, 3 };
 
-AM_API_PRIVATE long tell_callback(void* userdata)
-{
-    auto* file = static_cast<File*>(userdata);
-    return file->Position();
-}
+        switch (channelCount)
+        {
+        case 6:
+            return k51;
+        case 8:
+            return k71;
+        default:
+            return nullptr;
+        }
+    }
 
-AM_API_PRIVATE ov_callbacks OV_CALLBACKS = { read_callback, seek_callback, nullptr, tell_callback };
+    size_t read_callback(void* ptr, size_t size, size_t nmemb, void* userdata)
+    {
+        auto* file = static_cast<File*>(userdata);
+        return file->Read(static_cast<AmUInt8Buffer>(ptr), nmemb);
+    }
+
+    int seek_callback(void* userdata, ogg_int64_t offset, int whence)
+    {
+        auto* file = static_cast<File*>(userdata);
+        file->Seek(offset, static_cast<eFileSeekOrigin>(whence));
+        return 0;
+    }
+
+    long tell_callback(void* userdata)
+    {
+        auto* file = static_cast<File*>(userdata);
+        return file->Position();
+    }
+
+    ov_callbacks OV_CALLBACKS = { read_callback, seek_callback, nullptr, tell_callback };
+} // namespace
 
 bool VorbisCodec::VorbisDecoder::Open(std::shared_ptr<File> file)
 {
@@ -54,6 +81,19 @@ bool VorbisCodec::VorbisDecoder::Open(std::shared_ptr<File> file)
 
     const vorbis_info* info = ov_info(&_vorbis, -1);
     const AmUInt32 framesCount = ov_pcm_total(&_vorbis, -1);
+
+    // An Ogg file may chain streams of different formats.
+    for (int i = 0; i < ov_streams(&_vorbis); ++i)
+    {
+        const vorbis_info* link = ov_info(&_vorbis, i);
+        if (link->channels == info->channels && link->rate == info->rate)
+            continue;
+
+        ov_clear(&_vorbis);
+        _file.reset();
+        amLogError("The format changes inside the file: '" AM_OS_CHAR_FMT "'.", file->GetPath().c_str());
+        return false;
+    }
 
     m_format.SetAll(info->rate, info->channels, 16, framesCount, info->channels * sizeof(AmAudioSample), eAudioSampleFormat_Float32);
 
@@ -90,48 +130,38 @@ AmUInt64 VorbisCodec::VorbisDecoder::Stream(AudioBuffer* out, AmUInt64 bufferOff
     if (!_initialized)
         return 0;
 
+    if (!Seek(seekOffset))
+        return 0;
+
     const AmUInt16 channels = m_format.GetNumChannels();
+    const AmUInt8* order = GetChannelOrder(channels);
 
-    AmInt64 size = length;
     AmUInt64 read = 0;
-
-    AmReal32** data;
-
-    while (size > 0)
+    while (read < length)
     {
-        if (!Seek(seekOffset + read))
-            return 0;
+        AmReal32** data = nullptr;
+        const long ret = ov_read_float(&_vorbis, &data, static_cast<int>(AM_MIN(length - read, static_cast<AmUInt64>(INT_MAX))), nullptr);
 
-        const AmInt64 ret = ov_read_float(&_vorbis, &data, static_cast<AmInt32>(size), nullptr);
+        // Vorbis resumes by itself after damaged or missing data.
+        if (ret == OV_HOLE)
+            continue;
+
+        if (ret < 0)
+        {
+            amLogError("Corrupt bitstream section!.");
+            return 0;
+        }
 
         if (ret == 0)
             break;
 
-        if (ret > 0)
+        for (AmUInt16 i = 0; i < channels; ++i)
         {
-            for (AmUInt16 i = 0; i < channels; ++i)
-            {
-                auto& channel = out->GetChannel(i);
-                std::memcpy(&channel[bufferOffset] + read, data[i], ret * sizeof(AmAudioSample));
-            }
-
-            size -= ret;
-            read += ret;
+            auto& channel = out->GetChannel(order != nullptr ? order[i] : i);
+            std::memcpy(&channel[bufferOffset + read], data[i], ret * sizeof(AmAudioSample));
         }
-        else
-        {
-            if (ret == OV_EBADLINK)
-            {
-                amLogError("Corrupt bitstream section!.");
-                return 0;
-            }
 
-            if (ret == OV_EINVAL)
-            {
-                amLogError("Invalid bitstream section!.");
-                return 0;
-            }
-        }
+        read += ret;
     }
 
     return read;
@@ -189,9 +219,8 @@ bool VorbisCodec::VorbisEncoderInternal::init(AmUInt32 channels, AmUInt32 sample
         return false;
     }
 
-    // Initialize OGG stream with random serial number
-    srand(time(nullptr));
-    ogg_stream_init(&_ogg_stream_state, rand());
+    // Streams with the same serial number cannot be chained in a file.
+    ogg_stream_init(&_ogg_stream_state, static_cast<int>(std::random_device{}()));
 
     _initialized = true;
     return true;
@@ -405,8 +434,9 @@ AmUInt64 VorbisCodec::VorbisEncoder::Write(AudioBuffer* in, AmUInt64 offset, AmU
     std::vector<const AmReal32*> channel_ptrs;
     channel_ptrs.resize(channels);
 
+    const AmUInt8* order = GetChannelOrder(channels);
     for (AmUInt16 channel = 0; channel < channels; channel++)
-        channel_ptrs[channel] = &(*in)[channel][offset];
+        channel_ptrs[channel] = &(*in)[order != nullptr ? order[channel] : channel][offset];
 
     if (_vorbis.write_samples(channel_ptrs.data(), static_cast<AmUInt32>(length)))
         return length;
